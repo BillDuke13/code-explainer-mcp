@@ -115,7 +115,7 @@ npm run smoke          # in another terminal: lists tools and calls explain_code
 
 | Task                        | Command                                   |
 | --------------------------- | ----------------------------------------- |
-| All checks (CI runs these)  | `npm run check`                           |
+| All checks                  | `npm run check`                           |
 | Tests                       | `npm test`                                |
 | Lint / auto-fix             | `npm run lint` / `npm run lint:fix`       |
 | Type-check source and tests | `npm run typecheck`                       |
