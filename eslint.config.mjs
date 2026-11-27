@@ -1,25 +1,19 @@
 import js from '@eslint/js';
-import tseslint from 'typescript-eslint';
+import { defineConfig } from 'eslint/config';
 import prettier from 'eslint-config-prettier';
+import globals from 'globals';
+import tseslint from 'typescript-eslint';
 
-export default tseslint.config(
+export default defineConfig(
 	{
-		ignores: ['worker-configuration.d.ts', '.wrangler/**', 'node_modules/**'],
+		ignores: ['worker-configuration.d.ts', '.wrangler/**', 'node_modules/**', 'dist/**', '.gitnexus/**'],
 	},
 	js.configs.recommended,
-	...tseslint.configs.recommended,
+	tseslint.configs.recommended,
 	{
-		languageOptions: {
-			globals: {
-				Request: 'readonly',
-				Response: 'readonly',
-				Headers: 'readonly',
-				URL: 'readonly',
-				fetch: 'readonly',
-				console: 'readonly',
-			},
-		},
+		files: ['scripts/**/*.mjs'],
+		languageOptions: { globals: globals.node },
 	},
-	// Keep ESLint clear of formatting rules — Prettier owns formatting.
+	// Prettier owns formatting; this turns off every ESLint rule that would fight it.
 	prettier,
 );

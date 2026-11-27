@@ -13,21 +13,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      WRANGLER_SEND_METRICS: "false"
+      WRANGLER_SEND_METRICS: 'false'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
       - run: npm ci
       - name: Lint
         run: npm run lint
-      - name: Typecheck source
-        run: npx tsc --noEmit
-      - name: Typecheck tests
-        run: npx tsc -p test/tsconfig.json --noEmit
+      - name: Typecheck
+        run: npm run typecheck
       - name: Check formatting
-        run: npx prettier --check "src/**/*.ts" "test/**/*.ts" "*.md" "docs/**/*.html"
+        run: npm run format:check
       - name: Test
         run: npm test
+      - name: Bundle for Workers
+        run: npx wrangler deploy --dry-run --outdir=dist

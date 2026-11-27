@@ -3,7 +3,7 @@
 	<head>
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
-		<title>Code Explainer MCP — Documentation</title>
+		<title>Code Explainer MCP — Architecture</title>
 		<style>
 			:root {
 				--bg: #ffffff;
@@ -134,17 +134,14 @@
 		<header>
 			<div class="inner">
 				<h1>Code Explainer MCP</h1>
-				<p>
-					A Cloudflare Worker that explains source code with an ASCII architecture diagram, a functionality summary, and a component
-					breakdown.
-				</p>
+				<p>Architecture notes for a remote MCP server on Cloudflare Workers that summarizes code with static pattern matching.</p>
 			</div>
 			<nav>
 				<a href="#overview">Overview</a>
-				<a href="#architecture">Architecture</a>
-				<a href="#api">API reference</a>
+				<a href="#modules">Modules</a>
+				<a href="#request-flow">Request flow</a>
+				<a href="#analysis">Analysis pipeline</a>
 				<a href="#languages">Languages</a>
-				<a href="#development">Development</a>
 				<a href="#limitations">Limitations</a>
 			</nav>
 		</header>
@@ -153,357 +150,225 @@
 			<section id="overview">
 				<h2>Overview</h2>
 				<p>
-					Code Explainer MCP is a single-file Cloudflare Worker. Given a code snippet and its language, it returns a Markdown report
-					containing an ASCII architecture diagram, a summary of the code's core purpose, and a list of the main classes and functions with
-					short descriptions.
+					The Worker exposes one MCP tool, <code>explain_code</code>, over Streamable HTTP at <code>/mcp</code>. Given a snippet and a
+					language name it returns Markdown with a structure outline, the likely purpose, and the declared classes and functions.
 				</p>
 				<p>
-					All analysis runs inside the Worker using regular expressions and pattern matching. There are
-					<strong>no LLM calls and no external runtime dependencies</strong> — the entire implementation lives in <code>src/index.ts</code>.
+					Analysis runs in the Worker with regular expressions. There are no LLM calls and no outbound requests. The tool contract,
+					endpoints, status codes, configuration, and client setup are documented in <code>README.md</code>; this page covers how the code
+					is organized and where its heuristics fall short.
 				</p>
-				<div class="note warn">
-					<strong>About the name.</strong> The project is named for the Model Context Protocol and retains <code>workers-mcp</code> in its
-					deploy pipeline, but the current Worker does not use <code>workers-mcp</code> at runtime and does not speak the MCP JSON-RPC
-					protocol. It serves a plain HTTP JSON endpoint (see <a href="#api">API reference</a>). See
-					<a href="#limitations">Known limitations</a> for details.
-				</div>
 			</section>
 
-			<section id="architecture">
-				<h2>Architecture</h2>
-				<p>
-					The Worker's default <code>fetch</code> export is the only entry point. It authenticates the request, then either runs an analysis
-					(POST) or returns a static info page (GET/HEAD), answering any other method with <code>405</code>. The analysis is orchestrated by
-					<code>explainCode</code>, which calls four module-private helpers and assembles their output into Markdown.
-				</p>
-				<h3>Request flow</h3>
-				<pre><code>          HTTP request
-               │
-               ▼
-        ┌──────────────┐   GET/HEAD
-        │    fetch()   │ ───────────────▶ HTML info page (200)
-        └──────────────┘
-               │ POST                 (other methods ──▶ 405)
-               ▼
-        SHARED_SECRET configured?  ── no ──▶ 503 Service not configured
-               │ yes
-               ▼
-        Authorization: Bearer &lt;SHARED_SECRET&gt;
-               │
-        ┌──────┴───────┐
-     invalid          valid
-        │                │
-        ▼                ▼
-   401 Unauthorized   parse JSON body  ── invalid ──▶ 500 Error processing request
-                         │
-            method === "explainCode" && params.length >= 2
-                         │ no ──▶ 400 Invalid method or parameters
-                         │ yes
-                         ▼
-                   explainCode(code, language)
-                         │
-                         ▼
-                 { "result": "&lt;markdown&gt;" }  (200)</code></pre>
+			<section id="modules">
+				<h2>Modules</h2>
+				<pre><code>src/index.ts ──────────▶ src/info-page.ts         GET/HEAD /
+     │
+     └── /mcp ─────────▶ src/mcp-server.ts        Origin check, McpServer factory, explain_code
+                              │
+                              ├──▶ src/auth.ts    fail-closed bearer check
+                              │
+                              └──▶ src/analysis/explain.ts
+                                        ├──▶ structure-diagram.ts ──▶ declarations.ts, blocks.ts
+                                        ├──▶ component-summary.ts ──▶ blocks.ts
+                                        ├──▶ purpose.ts
+                                        └──▶ declarations.ts ──────▶ blocks.ts
 
-				<h3>Analysis pipeline</h3>
-				<pre><code>explainCode(code, language)
-   │
-   ├─▶ generateArchitectureDiagram   → ASCII diagram (classes, functions, imports, relationships)
-   │       └─ extractBlock           → brace/indentation-matched declaration body
-   │
-   ├─▶ extractCoreFunctionality      → prose summary of primary/secondary purpose
-   │
-   ├─▶ extractComponents             → main classes + functions
-   │       ├─ extractBlock
-   │       └─ generateComponentDescription → per-component description
-   │
-   └─▶ assemble Markdown report</code></pre>
-
-				<h3>Helpers</h3>
+(every analysis module takes its patterns from languages.ts)</code></pre>
 				<table>
 					<thead>
 						<tr>
-							<th>Function</th>
+							<th>Module</th>
 							<th>Responsibility</th>
 						</tr>
 					</thead>
 					<tbody>
 						<tr>
-							<td><code>explainCode</code></td>
-							<td>Orchestrates the helpers and assembles the final Markdown report.</td>
+							<td><code>index.ts</code></td>
+							<td>Routes by path and method. Holds no logic of its own.</td>
 						</tr>
 						<tr>
-							<td><code>generateArchitectureDiagram</code></td>
+							<td><code>mcp-server.ts</code></td>
 							<td>
-								Extracts classes (with inheritance), top-level functions, and imports using language-specific regexes, infers
-								<code>inherits</code>/<code>calls</code> relationships, and renders an ASCII diagram.
+								Registers <code>explain_code</code> with its zod input schema and builds the stateless handler with
+								<code>createMcpHandler</code> from <code>@modelcontextprotocol/server</code>. A fresh <code>McpServer</code> is created per
+								request.
 							</td>
 						</tr>
 						<tr>
-							<td><code>extractCoreFunctionality</code></td>
+							<td><code>auth.ts</code></td>
 							<td>
-								Counts matches across purpose categories (network, UI, data processing, authentication, database, testing, algorithm, file
-								system) and writes a prose summary of the primary and secondary purpose.
+								Returns <code>503</code> for an unset or placeholder secret, <code>401</code> for a bad token, otherwise lets the request
+								through.
 							</td>
 						</tr>
 						<tr>
-							<td><code>extractComponents</code></td>
-							<td>Collects the main classes and functions (including JS/TS arrow functions) for the breakdown lists.</td>
-						</tr>
-						<tr>
-							<td><code>generateComponentDescription</code></td>
+							<td><code>analysis/languages.ts</code></td>
 							<td>
-								Returns a description for one component: an existing doc comment (JSDoc, Python docstring, or line comments) when present,
-								otherwise a description inferred from code patterns.
+								One <code>LanguageProfile</code> per language family: class, function, arrow-function, and import patterns, and block style.
 							</td>
 						</tr>
 						<tr>
-							<td><code>extractBlock</code></td>
+							<td><code>analysis/declarations.ts</code></td>
+							<td>Finds classes (with parent type), functions, top-level functions, and imports. Shared by the diagram and the lists.</td>
+						</tr>
+						<tr>
+							<td><code>analysis/blocks.ts</code></td>
+							<td>Returns a declaration's body by brace matching, or by indentation for Python.</td>
+						</tr>
+						<tr>
+							<td><code>analysis/structure-diagram.ts</code></td>
+							<td>Renders dependencies, the class hierarchy, and calls between top-level functions as plain text.</td>
+						</tr>
+						<tr>
+							<td><code>analysis/purpose.ts</code></td>
 							<td>
-								Returns a declaration's body: balanced <code>{ }</code> brace matching for brace-delimited languages, or indentation
-								analysis for Python.
+								Scores keyword signals per purpose (network, UI, data processing, authentication, database, testing, algorithms, file
+								system).
 							</td>
+						</tr>
+						<tr>
+							<td><code>analysis/component-summary.ts</code></td>
+							<td>Summarizes one class or function, preferring its doc comment and falling back to keyword signals in its body.</td>
+						</tr>
+						<tr>
+							<td><code>analysis/explain.ts</code></td>
+							<td>Assembles the Markdown report.</td>
 						</tr>
 					</tbody>
 				</table>
-
-				<h3>Report format</h3>
-				<p>A successful analysis returns Markdown with these sections:</p>
-				<pre><code># Code Analysis for &lt;language&gt; Code
-
-## Architecture Diagram
-```
-&lt;ASCII diagram&gt;
-```
-
-## Core Functionality
-&lt;prose summary&gt;
-
-## Main Classes:
-- &lt;name&gt;: &lt;description&gt;
-
-## Main Functions:
-- &lt;name&gt;: &lt;description&gt;</code></pre>
+				<div class="note">
+					<code>src/analysis/</code> is pure (string in, string out) and never imports the SDK, <code>Request</code>, or <code>Env</code>.
+					That keeps it unit-testable and lets the transport change without touching the heuristics.
+				</div>
 			</section>
 
-			<section id="api">
-				<h2>API reference</h2>
+			<section id="request-flow">
+				<h2>Request flow</h2>
+				<pre><code>request
+   │
+   ├─ path "/"     ── GET/HEAD ──▶ info page (200)        other methods ──▶ 405
+   ├─ other paths  ─────────────▶ 404
+   └─ path "/mcp"
+        │
+        ├─ Origin present and not in ALLOWED_ORIGINS ──▶ 403
+        ├─ SHARED_SECRET unset or placeholder ─────────▶ 503
+        ├─ Bearer token missing or wrong ──────────────▶ 401
+        └─ createMcpHandler
+             ├─ 2026-07-28 request ──▶ per-request McpServer ──▶ JSON or SSE response
+             └─ 2025-era request ────▶ stateless fallback (GET/DELETE ──▶ 405)</code></pre>
+			</section>
 
-				<h3>POST — explain code</h3>
-				<p>Send a JSON body and the bearer token. <code>params[0]</code> is the source code; <code>params[1]</code> is the language.</p>
-				<pre><code>POST /
-Authorization: Bearer &lt;SHARED_SECRET&gt;
-Content-Type: application/json
+			<section id="analysis">
+				<h2>Analysis pipeline</h2>
+				<pre><code>explainCode(code, language)
+   │
+   ├─ resolveLanguage(language)          → LanguageProfile
+   ├─ renderStructureDiagram             → "## Structure"
+   ├─ summarizePurpose                   → "## Purpose"
+   ├─ findClasses   + describeComponent  → "## Classes"
+   └─ findFunctions + describeComponent  → "## Functions"</code></pre>
+				<h3>Report format</h3>
+				<pre><code># &lt;language&gt; code analysis
 
-{
-	"method": "explainCode",
-	"params": ["function add(a, b) { return a + b; }", "javascript"]
-}</code></pre>
-				<p>Success returns <code>200</code> with <code>Content-Type: application/json</code>:</p>
-				<pre><code>{
-	"result": "# Code Analysis for javascript Code\n\n## Architecture Diagram\n..."
-}</code></pre>
+## Structure
+```text
+Dependencies
+  &lt;module&gt;
+Classes
+  &lt;Base&gt;
+  └─ &lt;Derived&gt;
+Functions
+  &lt;caller&gt; -&gt; &lt;callee&gt;
+```
 
-				<h3>GET — info page</h3>
-				<p>
-					A <code>GET</code> request returns a small HTML page (<code>200</code>, <code>text/html</code>) describing how to call the
-					endpoint.
-				</p>
+## Purpose
+&lt;one or two sentences&gt;
 
-				<h3>Status codes</h3>
-				<table>
-					<thead>
-						<tr>
-							<th>Status</th>
-							<th>When</th>
-							<th>Body</th>
-						</tr>
-					</thead>
-					<tbody>
-						<tr>
-							<td><code>200</code></td>
-							<td>Valid POST, or a <code>GET</code>/<code>HEAD</code></td>
-							<td><code>{ "result": "&lt;markdown&gt;" }</code>, or the HTML info page</td>
-						</tr>
-						<tr>
-							<td><code>401</code></td>
-							<td>POST with a missing or incorrect <code>Authorization</code> header</td>
-							<td><code>Unauthorized</code></td>
-						</tr>
-						<tr>
-							<td><code>503</code></td>
-							<td><code>SHARED_SECRET</code> is unset or still the placeholder (the Worker fails closed)</td>
-							<td><code>Service not configured: …</code></td>
-						</tr>
-						<tr>
-							<td><code>400</code></td>
-							<td>
-								<code>method</code> is not <code>explainCode</code>, fewer than two <code>params</code>, or non-string <code>params</code>
-							</td>
-							<td><code>Invalid method or parameters</code></td>
-						</tr>
-						<tr>
-							<td><code>413</code></td>
-							<td>The code (<code>params[0]</code>) exceeds the maximum length (100,000 characters)</td>
-							<td><code>Code exceeds the maximum length …</code></td>
-						</tr>
-						<tr>
-							<td><code>405</code></td>
-							<td>A request method other than <code>POST</code>, <code>GET</code>, or <code>HEAD</code></td>
-							<td><code>Method Not Allowed</code></td>
-						</tr>
-						<tr>
-							<td><code>500</code></td>
-							<td>Body is not valid JSON, or another error is thrown</td>
-							<td><code>Error processing request</code></td>
-						</tr>
-					</tbody>
-				</table>
+## Classes
+- `&lt;name&gt;`: &lt;summary&gt;      (or "None detected.")
 
-				<h3>Example — curl</h3>
-				<pre><code>curl -X POST https://your-worker-url.workers.dev \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer YOUR_SECRET_KEY_HERE" \
-  -d '{"method":"explainCode","params":["function add(a, b) { return a + b; }","javascript"]}'</code></pre>
+## Functions
+- `&lt;name&gt;`: &lt;summary&gt;      (or "None detected.")</code></pre>
 			</section>
 
 			<section id="languages">
 				<h2>Language support</h2>
 				<p>
-					Class, function, and import detection use patterns selected by the <code>language</code> argument (case-insensitive). Languages
-					outside this list fall back to generic patterns.
+					The <code>language</code> argument is matched case-insensitively against these aliases; anything else uses the generic profile.
 				</p>
 				<table>
 					<thead>
 						<tr>
-							<th>Language argument</th>
-							<th>Detection notes</th>
+							<th>Aliases</th>
+							<th>Detection</th>
 						</tr>
 					</thead>
 					<tbody>
 						<tr>
-							<td><code>javascript</code>, <code>typescript</code>, <code>js</code>, <code>ts</code></td>
 							<td>
-								<code>class … extends …</code>, <code>function name</code>, ES <code>import</code>, and
-								<code>const x = (…) =&gt;</code> arrow functions.
+								<code>javascript</code>, <code>js</code>, <code>jsx</code>, <code>typescript</code>, <code>ts</code>, <code>tsx</code>
+							</td>
+							<td>
+								<code>class … extends …</code>, <code>function name</code>, <code>const name = (…) =&gt;</code>, ES <code>import</code>.
 							</td>
 						</tr>
 						<tr>
-							<td><code>python</code></td>
-							<td><code>class Name(Base):</code>, <code>def name</code>, and <code>from … import</code> / <code>import …</code>.</td>
+							<td><code>python</code>, <code>py</code></td>
+							<td>
+								<code>class Name(Base):</code>, <code>def name</code>, <code>from … import</code> / <code>import …</code>; indentation-based
+								blocks.
+							</td>
 						</tr>
 						<tr>
-							<td><code>java</code>, <code>c#</code>, <code>csharp</code></td>
-							<td><code>class … extends … implements …</code>, modifier-typed methods, and <code>import …;</code>.</td>
+							<td><code>java</code>, <code>c#</code>, <code>csharp</code>, <code>cs</code></td>
+							<td><code>class … extends … implements …</code>, typed method declarations, <code>import …;</code>.</td>
 						</tr>
 						<tr>
-							<td>any other value</td>
-							<td>Generic patterns for classes, functions/<code>def</code>/braced declarations, and import-like keywords.</td>
+							<td>anything else</td>
+							<td>
+								<code>class</code>, <code>function</code>/<code>def</code>, <code>name(…) {</code> declarations, and
+								<code>import</code>/<code>require</code>/<code>include</code>/<code>using</code> module names.
+							</td>
 						</tr>
 					</tbody>
 				</table>
 				<p>
-					Each language also contributes extra keyword patterns to the core-functionality classifier (for example React/axios for
-					JavaScript, Flask/Django for Python, JDBC for Java, Entity Framework for C#).
+					Each dedicated language also adds purpose signals (for example React and axios for JavaScript, Flask and SQLAlchemy for Python,
+					JDBC for Java, Entity Framework for C#).
 				</p>
-			</section>
-
-			<section id="development">
-				<h2>Development &amp; deployment</h2>
-
-				<h3>Local development</h3>
-				<p>
-					Put a <strong>real</strong> secret in <code>.dev.vars</code> (gitignored) so <code>wrangler dev</code> injects it. The Worker
-					fails closed: with the <code>wrangler.jsonc</code> placeholder <code>YOUR_SECRET_KEY_HERE</code> (or no secret), every POST
-					returns <code>503</code>.
-				</p>
-				<pre><code># .dev.vars
-SHARED_SECRET=your-local-secret</code></pre>
-				<pre><code>npm install
-npm run dev        # wrangler dev on http://localhost:8787</code></pre>
-
-				<h3>Quality checks</h3>
-				<table>
-					<thead>
-						<tr>
-							<th>Task</th>
-							<th>Command</th>
-						</tr>
-					</thead>
-					<tbody>
-						<tr>
-							<td>Tests (Vitest, workers pool)</td>
-							<td><code>npm test</code></td>
-						</tr>
-						<tr>
-							<td>Lint</td>
-							<td><code>npm run lint</code> / <code>npm run lint:fix</code></td>
-						</tr>
-						<tr>
-							<td>Type-check (source)</td>
-							<td><code>npx tsc --noEmit</code></td>
-						</tr>
-						<tr>
-							<td>Type-check (tests)</td>
-							<td><code>npx tsc -p test/tsconfig.json --noEmit</code></td>
-						</tr>
-						<tr>
-							<td>Format</td>
-							<td><code>npx prettier --write .</code></td>
-						</tr>
-						<tr>
-							<td>Regenerate binding types</td>
-							<td><code>npm run cf-typegen</code></td>
-						</tr>
-					</tbody>
-				</table>
-				<p>
-					The root <code>tsconfig.json</code> excludes <code>test/</code>, so <code>npx tsc --noEmit</code> checks only the source;
-					type-check the tests with their own config as shown above.
-				</p>
-
-				<h3>Deploy</h3>
-				<pre><code>wrangler secret put SHARED_SECRET   # set the production secret once
-npm run deploy                      # workers-mcp docgen src/index.ts && wrangler deploy</code></pre>
-				<div class="note">
-					Store the secret with <code>wrangler secret put</code>; never commit a real value into <code>wrangler.jsonc</code>. The
-					placeholder there exists only so local <code>wrangler dev</code> has a value.
-				</div>
 			</section>
 
 			<section id="limitations">
 				<h2>Known limitations</h2>
 				<ul>
 					<li>
-						<strong>Heuristic, not parsed.</strong> Detection relies on regular expressions and substring checks rather than a real parser,
-						so unusual formatting, nested generics, or uncommon syntax can be missed or misattributed.
+						<strong>Heuristic, not parsed.</strong> Regular expressions miss unusual formatting and can misattribute nested generics,
+						decorators, or uncommon syntax.
 					</li>
 					<li>
-						<strong>Block extraction is heuristic.</strong> <code>extractBlock</code> matches balanced <code>{ }</code> braces for
-						brace-delimited languages and uses indentation for Python. Other indentation-based languages handled by the generic fallback
-						still find no braces, so their component descriptions fall back to generic, pattern-derived text.
+						<strong>Block extraction counts every brace.</strong> Braces inside strings, template literals, and comments are counted, which
+						can cut a body short or extend it.
 					</li>
 					<li>
-						<strong>Substring call detection.</strong> Function-call relationships are inferred from <code>name(</code> appearing in another
-						function's body, which can over-report calls when names collide with other identifiers.
+						<strong>Name-based call detection.</strong> A call is any <code>name(</code> in another function's body, so shadowed or
+						same-named identifiers can produce false edges.
 					</li>
 					<li>
-						<strong>Single-shot output.</strong> The report ends with a follow-up question, but the endpoint is stateless and cannot hold a
-						conversation — each request is analyzed independently.
+						<strong>JavaScript class methods</strong> are not listed; only <code>function</code> declarations and <code>const</code> arrow
+						functions are.
 					</li>
 					<li>
-						<strong>Auth comparison.</strong> The bearer token is checked by comparing SHA-256 digests in constant time, leaking neither the
-						secret's content nor its length through response timing. The Worker also fails closed, returning <code>503</code> until a real
-						<code>SHARED_SECRET</code> is configured. Add rate limiting in front of the Worker for higher-assurance deployments.
+						<strong>Bounded work per request.</strong> Lists and the diagram show at most 100 classes and 100 functions, a body is read for
+						at most 10,000 characters, and pattern quantifiers are length-bounded so adversarial input stays linear.
 					</li>
 					<li>
-						<strong>Input size cap.</strong> Code longer than 100,000 characters is rejected with <code>413</code> before analysis, bounding
-						worst-case regex work on adversarial input.
+						<strong>No OAuth, no rate limiting.</strong> Access is a single shared bearer token. Put Cloudflare rate limiting in front of
+						shared deployments.
 					</li>
 					<li>
-						<strong><code>workers-mcp</code> is vestigial.</strong> It remains a dependency and <code>docgen</code> runs at deploy time, but
-						the Worker does not define a <code>WorkerEntrypoint</code> class or use the MCP protocol at runtime. The served behavior is
-						entirely the hand-written <code>fetch</code> handler.
+						<strong>No CORS preflight handling.</strong> Browser-based clients on an allowed origin still need CORS headers, which the
+						Worker does not send.
 					</li>
 				</ul>
 			</section>
@@ -512,8 +377,8 @@ npm run deploy                      # workers-mcp docgen src/index.ts && wrangle
 		<footer>
 			<div class="inner">
 				<p>
-					Source: <code>src/index.ts</code> · Configuration: <code>wrangler.jsonc</code> · Tests: <code>test/index.spec.ts</code>. Licensed
-					under the Apache License 2.0.
+					Source: <code>src/</code> · Configuration: <code>wrangler.jsonc</code> · Tests: <code>test/</code>. Licensed under the Apache
+					License 2.0.
 				</p>
 			</div>
 		</footer>
